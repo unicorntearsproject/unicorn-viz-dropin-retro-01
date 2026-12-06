@@ -113,6 +113,9 @@ class ANSIViewer(BaseEffect):
     NAME = "ANSI Viewer"
     AUTHOR = "unicorn-viz"
     TAGS = ['retro', 'ansi', 'classic', 'groovy', 'intense']
+    # Motion is CPU-integrated: a speed change leaves self.time alone.
+    SPEED_TIME_BIAS = 1.0
+    SPEED_TIME_SCALE = 0.0
     PING_PONG_FRIENDS: list[str] = []
 
     def _init(self) -> None:

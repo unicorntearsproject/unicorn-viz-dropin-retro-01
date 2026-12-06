@@ -10,7 +10,7 @@ Fixes and upgrades:
 """
 from __future__ import annotations
 
-__version__ = '0.9.1'
+__version__ = '0.9.2'
 
 import math
 
@@ -139,6 +139,9 @@ class FractalZoom(BaseEffect):
     NAME = 'Fractal Zoom'
     AUTHOR = 'unicorn-viz'
     TAGS = ['retro', 'psychedelic', 'chill', 'groovy']
+    # Motion is CPU-integrated: a speed change leaves self.time alone.
+    SPEED_TIME_BIAS = 1.0
+    SPEED_TIME_SCALE = 0.0
     PING_PONG_FRIENDS = [
         'Kaleidoscope',
         'Psychedelic',
