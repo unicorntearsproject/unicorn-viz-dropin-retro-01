@@ -37,11 +37,16 @@ uniform float iEra;
 uniform float iHueDrift;
 uniform float iMood;
 uniform float iStarDensity;
+uniform float iStarDrift;   // CPU-integrated star-field drift, [0, 128)
 
 in vec2 v_uv;
 out vec4 fragColor;
 
 float hash(vec2 p) {
+    // Bounded first: star cells reach ~15,000, past where this sin hash
+    // collapses in float32 (audit 2026-09-30 E2).  Every wrap below is
+    // chosen to move its hash input by a whole multiple of this 512.
+    p = mod(p, 512.0);
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
 }
 
@@ -102,8 +107,11 @@ void main() {
 
     // tw: bounded time for hash/fbm inputs — unbounded t (start phase up
     // to 10k) collapses the finest fbm octave and the star/streak hashes
-    // past float32's 2^23 (audit 2026-08-03 §8 Class B).
-    float tw = mod(t, 1024.0);
+    // past float32's 2^23 (audit 2026-08-03 §8 Class B).  Wrapped at 5120,
+    // where the drift tw * 0.3 / tw * 0.2 is a whole multiple of the hash
+    // period in every octave; the 1024 wrap popped the canvas (audit
+    // 2026-11-26 P2-9).
+    float tw = mod(t, 5120.0);
     float n = fbm(p * (2.2 + iFlow * 0.9) + vec2(tw * 0.3, -tw * 0.2));
     float brush = abs(sin((n + p.x * 0.7 + p.y * 0.9 + sin(t * 0.4) * iFlow) * 28.0));
     brush = pow(1.0 - brush, 3.5 - iBass * 1.2);
@@ -119,8 +127,12 @@ void main() {
 
     // Stars + dynamic streaklets
     float star_thresh = 1.0 - iStarDensity * 3.0;
-    float stars = step(star_thresh, hash(floor((uv + vec2(mod(t * (0.2 + iFlow * 0.2), 128.0), 0.0)) * 120.0)));
-    float streak = smoothstep(0.995, 1.0, hash(floor((uv + vec2(-mod(t * 0.12, 128.0), mod(t * 0.07, 128.0))) * 170.0)));
+    // iStarDrift is integrated on the CPU: t * (0.2 + iFlow * 0.2) moved the
+    // star field ~1,000 cells per frame whenever iFlow retargeted (audit
+    // 2026-11-26 P2-14).  It wraps at 128 (128 * 120 = 30 * 512); the
+    // streaks wrap at 256 (256 * 170 = 85 * 512), so neither wrap pops.
+    float stars = step(star_thresh, hash(floor((uv + vec2(iStarDrift, 0.0)) * 120.0)));
+    float streak = smoothstep(0.995, 1.0, hash(floor((uv + vec2(-mod(t * 0.12, 256.0), mod(t * 0.07, 256.0))) * 170.0)));
     col += vec3(1.0, 0.95, 0.75) * stars * (0.4 + iBeat * 0.7 + iTreble * 0.4);
     col += vec3(0.8, 0.9, 1.0) * streak * (0.05 + iTreble * 0.16);
     col += palette(t * 0.02 + iEra * 0.6 + n * 0.2 + iMood * 0.35) * (0.05 + iMood * 0.06) * iHueDrift;
@@ -169,6 +181,7 @@ class VanGogh(BaseEffect):
         self._target_star_density = self._star_density
         self._mood_timer = 0.0
         self._mood_interval = float(self.rng.uniform(22.0, 45.0))
+        self._star_drift = float(self.rng.uniform(0.0, 128.0))
 
     def update(self, dt: float, audio: AudioData) -> None:
         super().update(dt, audio)
@@ -210,6 +223,12 @@ class VanGogh(BaseEffect):
         self._mood += (self._target_mood - self._mood) * mood_blend
         self._star_density += (self._target_star_density - self._star_density) * mood_blend
 
+        # Star drift at the shader's old rate, t * (0.2 + flow * 0.2) with
+        # t = iTime * (0.3 + 0.8 * speed), integrated so a flow retarget
+        # changes the drift's speed, not its position.
+        clock = dt * (0.3 + 0.8 * float(self.parameters["speed"]))
+        self._star_drift = (self._star_drift + clock * (0.2 + self._flow * 0.2)) % 128.0
+
     def render(self) -> None:
         self._prog["iTime"].value = self.time
         self._prog["iResolution"].value = (float(self.width), float(self.height))
@@ -224,6 +243,7 @@ class VanGogh(BaseEffect):
         self._prog["iHueDrift"].value = self._hue_drift
         self._prog["iMood"].value = self._mood
         self._prog["iStarDensity"].value = self._star_density
+        self._prog["iStarDrift"].value = self._star_drift
         self._vao.render(moderngl.TRIANGLE_STRIP)
 
     def destroy(self) -> None:

@@ -38,6 +38,10 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 float hash(vec2 p) {
+    // Bounded first: the background noise is fed t * 0.12 (over 1,000),
+    // past where this sin hash collapses in float32 and the background went
+    // blocky (audit 2026-09-30 E2).
+    p = mod(p, 512.0);
     return fract(sin(dot(p, vec2(21.7, 91.3))) * 48372.3);
 }
 

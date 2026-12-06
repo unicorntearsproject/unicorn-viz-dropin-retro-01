@@ -10,13 +10,22 @@ Fixes and upgrades:
 """
 from __future__ import annotations
 
-__version__ = '0.9.2'
+__version__ = '0.9.3'
 
 import math
 
 import moderngl
+import numpy as np
 
 from unicornviz.effects.base import AudioData, BaseEffect
+
+# Reference-orbit texture width: Z_0..Z_255.  The shader rebases a pixel when
+# it reaches the end, so iMaxIter may exceed it.
+_REF_SIZE = 256
+# Switch to the perturbation path once a pixel step falls below this many
+# float32 spacings at the centre (about zoom 8e3 at 1080p, where the plain
+# loop's blocks start to exceed a pixel).
+_PERTURB_ULPS = 4.0
 
 _VERT = """
 #version 330
@@ -31,8 +40,13 @@ void main() {
 _FRAG = """
 #version 330
 uniform vec2  iResolution;
-uniform float iCenterX;
-uniform float iCenterY;
+uniform vec2  iCenter;
+// 1 once float32 can no longer resolve a pixel step around the centre.
+uniform int   iPerturb;
+// Reference orbit Z_n of the view centre, computed in float64 on the CPU:
+// texel n holds Z_n (Z_0 = 0); iRefLen is the last valid index.
+uniform sampler2D iRef;
+uniform int   iRefLen;
 uniform float iZoom;
 uniform float iPalShift;
 uniform float iBass;
@@ -74,22 +88,53 @@ void main() {
     float s = sin(iRotation);
     uv = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
 
-    vec2 center = vec2(iCenterX, iCenterY);
-    vec2 cplx = center + (uv * iOrbitScale) / iZoom;
-
+    vec2 dc = (uv * iOrbitScale) / iZoom;     // this pixel's offset from the centre
     vec2 z = vec2(0.0);
     float orbit = 1e9;
     float trap = 1e9;
     int i;
     float m2 = 0.0;
 
-    for (i = 0; i < iMaxIter; i++) {
-        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + cplx;
-        m2 = dot(z, z);
-        orbit = min(orbit, abs(length(z) - 0.5));
-        trap = min(trap, abs(z.x) + abs(z.y) + iTrapBias * 0.02);
-        if (m2 > 256.0) {
-            break;
+    if (iPerturb == 0) {
+        // Shallow: float32 still resolves neighbouring pixels.
+        vec2 cplx = iCenter + dc;
+        for (i = 0; i < iMaxIter; i++) {
+            z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + cplx;
+            m2 = dot(z, z);
+            orbit = min(orbit, abs(length(z) - 0.5));
+            trap = min(trap, abs(z.x) + abs(z.y) + iTrapBias * 0.02);
+            if (m2 > 256.0) {
+                break;
+            }
+        }
+    } else {
+        // Deep: centre + dc no longer fits float32's mantissa (0.9.2 drew
+        // blocks up to 54 px wide for the last third of every voyage, audit
+        // 2026-11-26 P2-15).  Perturbation: the pixel iterates only its
+        // offset dz from the centre's float64 reference orbit, z = Z_m + dz;
+        // dz and dc keep their own exponent, so depth costs no precision.
+        // Rebasing (dz = z, m = 0) when the pixel nears zero or the
+        // reference runs out keeps it exact.
+        vec2 dz = vec2(0.0);
+        vec2 zm = vec2(0.0);    // Z_m, carried over: one fetch per iteration
+        int m = 0;
+        for (i = 0; i < iMaxIter; i++) {
+            vec2 w = 2.0 * zm + dz;
+            dz = vec2(w.x * dz.x - w.y * dz.y, w.x * dz.y + w.y * dz.x) + dc;
+            m++;
+            zm = texelFetch(iRef, ivec2(m, 0), 0).xy;
+            z = zm + dz;
+            m2 = dot(z, z);
+            orbit = min(orbit, abs(length(z) - 0.5));
+            trap = min(trap, abs(z.x) + abs(z.y) + iTrapBias * 0.02);
+            if (m2 > 256.0) {
+                break;
+            }
+            if (m2 < dot(dz, dz) || m >= iRefLen) {
+                dz = z;
+                zm = vec2(0.0);
+                m = 0;
+            }
         }
     }
 
@@ -174,6 +219,42 @@ class FractalZoom(BaseEffect):
         self._retarget_t = 0.0
         self._retarget_interval = float(self.rng.uniform(6.0, 11.0))
 
+        self._ref = np.zeros((_REF_SIZE, 2), dtype='f4')
+        self._ref_len = 1
+        self._ref_tex = self.ctx.texture((_REF_SIZE, 1), 2, dtype='f4')
+        self._ref_tex.filter = moderngl.NEAREST, moderngl.NEAREST
+        self._build_reference()
+
+    def _build_reference(self) -> None:
+        """Pick the shader path and, when deep, upload the centre's orbit.
+
+        The plain float32 loop is kept while a pixel step is at least
+        ``_PERTURB_ULPS`` float32 spacings at the centre, so the shallow part
+        of a voyage costs what it always did.  Deeper, the centre is iterated
+        in float64 here -- at most 255 complex steps of plain Python per frame
+        (tens of microseconds), stopping once it escapes -- for the shader's
+        perturbation path.
+        """
+        c = complex(self._cx + self._drift_x / max(self._zoom, 1.0),
+                    self._cy + self._drift_y / max(self._zoom, 1.0))
+        self._center = (c.real, c.imag)
+        step = 2.0 * self._orbit_scale / (max(self._zoom, 1e-6) * max(self.height, 1))
+        ulp = float(np.spacing(np.float32(max(abs(c.real), abs(c.imag)))))
+        self._perturb = step < _PERTURB_ULPS * ulp
+        if not self._perturb:
+            return
+        ref = self._ref
+        z = 0j
+        n = 0
+        for n in range(1, _REF_SIZE):
+            z = z * z + c
+            ref[n, 0] = z.real
+            ref[n, 1] = z.imag
+            if z.real * z.real + z.imag * z.imag > 256.0:
+                break
+        self._ref_len = n
+        self._ref_tex.write(ref.tobytes())
+
     def _choose_next_target(self, initial: bool = False) -> None:
         self._zoom = float(self.rng.uniform(0.50, 0.96))
         next_idx = int(self.rng.integers(0, len(_TARGETS)))
@@ -239,11 +320,15 @@ class FractalZoom(BaseEffect):
         # Reset well before precision trouble to avoid black traps.
         if self._zoom > self._zoom_ceiling:
             self._choose_next_target()
+        self._build_reference()
 
     def render(self) -> None:
         self._prog['iResolution'].value = (float(self.width), float(self.height))
-        self._prog['iCenterX'].value = float(self._cx + self._drift_x / max(self._zoom, 1.0))
-        self._prog['iCenterY'].value = float(self._cy + self._drift_y / max(self._zoom, 1.0))
+        self._ref_tex.use(location=0)
+        self._prog['iRef'].value = 0
+        self._prog['iRefLen'].value = int(self._ref_len)
+        self._prog['iCenter'].value = (float(self._center[0]), float(self._center[1]))
+        self._prog['iPerturb'].value = int(self._perturb)
         self._prog['iZoom'].value = float(self._zoom)
         self._prog['iPalShift'].value = float(self._pal_shift)
         self._prog['iBass'].value = float(self._bass)
@@ -264,3 +349,4 @@ class FractalZoom(BaseEffect):
         self._vao.release()
         self._vbo.release()
         self._prog.release()
+        self._ref_tex.release()
