@@ -167,15 +167,21 @@ class ANSIViewer(BaseEffect):
         try:
             raw = path.read_bytes()
             canvas = self._parser.parse(raw)
+            tex = canvas_to_texture(self.ctx, canvas, self._font_atlas)
+            # Swap only once the new texture exists, so a failure above leaves
+            # the old one for the except branch to release (audit 2026-11-26
+            # P3-22: it leaked on every failed load).
             if self._ansi_tex is not None:
                 self._ansi_tex.release()
-            self._ansi_tex = canvas_to_texture(self.ctx, canvas, self._font_atlas)
+            self._ansi_tex = tex
             info = getattr(canvas, "_sauce", {})
             title = info.get("title", "") or path.stem
             self._title = title
             log.info("ANSI Viewer loaded: %s (%dx%d)", path.name, canvas.width, canvas.height)
         except Exception as exc:
             log.warning("Failed to load %s: %s", path, exc)
+            if self._ansi_tex is not None:
+                self._ansi_tex.release()
             self._ansi_tex = self._make_fallback_tex()
             self._title = f"Error: {path.name}"
         self._scroll = 0.0
